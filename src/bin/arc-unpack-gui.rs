@@ -493,7 +493,6 @@ fn part_labels(a: &Analysis, selected: &BTreeSet<String>) -> String {
 }
 
 /// What the current selection needs from the folder and the disk.
-#[derive(Default, Clone)]
 #[derive(Clone)]
 struct RepairEntry {
     archive: String,
