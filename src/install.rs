@@ -101,6 +101,8 @@ pub struct InstallOptions {
     /// steps are skipped, so a stopped install can finish without unpacking archives that
     /// already succeeded. `None` = every archive the script names.
     pub only_archives: Option<Vec<String>>,
+    /// Archive-relative file paths to extract in selective repair mode; None = normal install.
+    pub selected_entries: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -595,6 +597,7 @@ fn run_role(
     opts: &InstallOptions,
     done_dir: Option<PathBuf>,
     md5: Option<Arc<Md5List>>,
+    selected_entries: Option<HashSet<String>>,
     sink: &Sink,
 ) -> Result<Summary> {
     if archives.is_empty() {
@@ -616,6 +619,8 @@ fn run_role(
         done_dir,
         md5,
         md5_prefix: String::new(),
+        selected_entries: selected_entries.clone(),
+        skip_existing: selected_entries.is_some(),
         first_job_started: None,
         publish: None,
     };
@@ -688,6 +693,7 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     let first = scan(&opts.repack_dir, None)?;
     // Preferred: run the installer's own install script (exact result, any post-processing).
     if opts.script
+        && opts.selected_entries.is_none()
         && opts.config.is_none()
         && let Some(setup) = &first.setup
     {
@@ -738,7 +744,13 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
             ),
         );
     }
-    let (need, _) = install_need(&scan, None, only, Some(&opts.target_dir));
+    let (need, _) = if let Some(selected) = &opts.selected_entries {
+        let selected_need = selected_entries_need(&scan, selected, only, &opts.target_dir);
+        let (_, packed) = install_need(&scan, None, only, None);
+        (selected_need, packed)
+    } else {
+        install_need(&scan, None, only, Some(&opts.target_dir))
+    };
     if let Some(free) = crate::guard::free_space(&opts.target_dir) {
         ensure!(
             free > need + (1 << 30),
@@ -778,7 +790,7 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     let _tools_in_cache = opts.config.is_none().then(|| CodecTools::new(&opts.cache_dir, &codec_dir, &tools));
     if !tools.is_empty() {
         sink(Event::Phase { name: "Extracting codec tools".into() });
-        let s = run_role(&tools, &cfg, &codec_dir, true, opts, None, None, sink)?;
+        let s = run_role(&tools, &cfg, &codec_dir, true, opts, None, None, None, sink)?;
         ensure!(s.problems.is_empty() && !s.cancelled, "codec tools failed: {}", s.problems.join("; "));
     }
 
@@ -788,7 +800,7 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     if !script_archives.is_empty() {
         sink(Event::Phase { name: "Setting aside installer scripts".into() });
         let dir = opts.cache_dir.join("scripts").join(opts.repack_dir.file_name().unwrap_or_default());
-        let s = run_role(&script_archives, &cfg, &dir, true, opts, None, None, sink)?;
+        let s = run_role(&script_archives, &cfg, &dir, true, opts, None, None, None, sink)?;
         if !s.problems.is_empty() {
             events::warn(sink, format!("installer scripts: {}", s.problems.join("; ")));
         }
@@ -843,9 +855,12 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
         .into_iter()
         .filter(|a| archive_wanted(&a.archive.path, opts.only_archives.as_deref()))
         .collect();
-    let mut summary = run_role(&game, &cfg, &opts.target_dir, overwrite, opts, Some(done_dir), md5.clone(), sink)?;
+    let selected_entries = opts.selected_entries.as_ref().map(|paths| paths.iter().map(|p| extract::md5_key(p)).collect::<HashSet<_>>());
+    let done_dir = opts.selected_entries.is_none().then_some(done_dir);
+    let mut summary = run_role(&game, &cfg, &opts.target_dir, overwrite, opts, done_dir, md5.clone(), selected_entries, sink)?;
     let mut setup_files = 0;
     if !summary.cancelled
+        && opts.selected_entries.is_none()
         && let Some(inno) = &inno
     {
         match install_setup_files(inno, &opts.target_dir, sink, None, false) {
@@ -855,6 +870,7 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     }
     let mut files_md5 = 0;
     if !summary.cancelled
+        && opts.selected_entries.is_none()
         && let Some(list) = &md5
     {
         sink(Event::Phase { name: "Checking files".into() });
@@ -1317,6 +1333,21 @@ pub fn install_need(scan: &Scan, needed: Option<&crate::setup_script::Preflight>
         _ => unpacked_size(&a.archive),
     }).sum();
     (bytes, packed)
+}
+
+/// Disk space needed for an explicit set of archive-relative paths. Complete files cost nothing;
+/// missing, damaged, or unverifiable files are budgeted at their full archived size.
+pub fn selected_entries_need(scan: &Scan, selected: &[String], only: Option<&[String]>, target: &Path) -> u64 {
+    let selected: HashSet<String> = selected.iter().map(|p| extract::md5_key(p)).collect();
+    let mut total = 0u64;
+    for archive in scan.archives.iter().filter(|a| a.role == Role::Game && archive_wanted(&a.archive.path, only)) {
+        for entry in archive.archive.entries.iter().filter(|e| !e.is_dir && selected.contains(&extract::md5_key(&e.path))) {
+            if extract::existing_entry_status(target, entry, archive.archive.checksum) != extract::ExistingStatus::Complete {
+                total = total.saturating_add(entry.size);
+            }
+        }
+    }
+    total
 }
 
 /// File names from a comma/semicolon list (`fg-03.bin, fg-04.bin`), for `--archives` / the window.
@@ -2988,6 +3019,8 @@ impl ScriptRunner<'_> {
             done_dir: None,
             md5: prefix.as_ref().and(self.md5.clone()),
             md5_prefix: prefix.unwrap_or_default(),
+            selected_entries: None,
+            skip_existing: false,
             first_job_started: None,
             publish: None,
         }
