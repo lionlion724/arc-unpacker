@@ -527,26 +527,38 @@ struct Check {
     repair_files: Vec<RepairEntry>,
 }
 
-fn check(a: &Analysis, selected: &BTreeSet<String>, target: &str, only_archives: Option<&[String]>) -> Check {
+fn check(
+    a: &Analysis,
+    selected: &BTreeSet<String>,
+    target: &str,
+    only_archives: Option<&[String]>,
+    repair_mode: bool,
+) -> Check {
     let target_path = Path::new(target.trim());
-    let repair_files: Vec<RepairEntry> = a.scan.archives.iter()
-        .filter(|scanned| scanned.role == install::Role::Game && install::archive_wanted(&scanned.archive.path, only_archives))
-        .flat_map(|scanned| {
-            scanned.archive.entries.iter()
-                .filter(|entry| !entry.is_dir)
-                .map(|entry| RepairEntry {
-                    archive: scanned.archive.name(),
-                    path: entry.path.clone(),
-                    size: entry.size,
-                    status: if target.trim().is_empty() {
-                        arc_unpack::extract::ExistingStatus::Missing
-                    } else {
-                        arc_unpack::extract::existing_entry_status(target_path, entry, scanned.archive.checksum)
-                    },
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    // CRC-scan existing game files only when repair mode is open. Normal installer preflight
+    // must not hash the whole installed game unnecessarily.
+    let repair_files: Vec<RepairEntry> = if repair_mode {
+        a.scan.archives.iter()
+            .filter(|scanned| scanned.role == install::Role::Game && install::archive_wanted(&scanned.archive.path, only_archives))
+            .flat_map(|scanned| {
+                scanned.archive.entries.iter()
+                    .filter(|entry| !entry.is_dir)
+                    .map(|entry| RepairEntry {
+                        archive: scanned.archive.name(),
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        status: if target.trim().is_empty() {
+                            arc_unpack::extract::ExistingStatus::Missing
+                        } else {
+                            arc_unpack::extract::existing_entry_status(target_path, entry, scanned.archive.checksum)
+                        },
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (Some(inno), Some(script), Some(exe)) = (&a.inno, &a.script, &a.setup_exe) else {
         let (need, _) = install::install_need(&a.scan, None, only_archives, Some(target_path).filter(|p| !p.as_os_str().is_empty()));
         return Check { need, repair_files, ..Default::default() };
@@ -645,8 +657,8 @@ struct App {
     analyzing: Option<(String, Receiver<Result<Analysis, String>>)>,
     selected: BTreeSet<String>,
     check: Option<Check>,
-    checking: Option<((BTreeSet<String>, String, String), Receiver<Check>)>,
-    checked_for: Option<(BTreeSet<String>, String, String)>,
+    checking: Option<((BTreeSet<String>, String, String, bool), Receiver<Check>)>,
+    checked_for: Option<(BTreeSet<String>, String, String, bool)>,
     /// `--select`: the parts to tick once the repack is read.
     preset: Option<BTreeSet<String>>,
     /// The parts being added to an installed game (for the result's title), if that's the run.
@@ -814,7 +826,7 @@ impl App {
                 self.analyzed = Some(path.clone());
             }
         }
-        let key = (self.selected.clone(), self.target.trim().to_string(), self.only_archives.trim().to_string());
+        let key = (self.selected.clone(), self.target.trim().to_string(), self.only_archives.trim().to_string(), self.repair_mode);
         if let Some((for_key, rx)) = &self.checking
             && let Ok(c) = rx.try_recv()
         {
@@ -835,9 +847,9 @@ impl App {
         {
             let (tx, rx) = unbounded();
             let only = install::parse_archive_names(&key.2);
-            let (a, sel, target, c) = (a.clone(), key.0.clone(), key.1.clone(), ctx.clone());
+            let (a, sel, target, repair_mode, c) = (a.clone(), key.0.clone(), key.1.clone(), key.3, ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(check(&a, &sel, &target, only.as_deref()));
+                let _ = tx.send(check(&a, &sel, &target, only.as_deref(), repair_mode));
                 c.request_repaint();
             });
             self.checking = Some((key, rx));
@@ -889,7 +901,7 @@ impl App {
             target_dir: PathBuf::from(self.target.trim()),
             cache_dir: cache,
             config: None,
-            verify_md5: !self.skip_check,
+            verify_md5: !self.skip_check && !self.repair_mode,
             jobs: 3,
             heavy_jobs: if self.limit_ram { 1 } else { 2 },
             writers: 8,
