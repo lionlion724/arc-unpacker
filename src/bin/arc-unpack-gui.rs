@@ -1553,17 +1553,18 @@ impl App {
                 arc_unpack::extract::ExistingStatus::Complete => ("OK", ACCENT),
                 arc_unpack::extract::ExistingStatus::Unverifiable => ("CRC UNKNOWN", WARN),
             };
-            let name = one_line(ui, cd(&file.path, 16.0).color(INK), (ui.available_width() - 190.0).max(40.0));
+            let enabled = file.status != arc_unpack::extract::ExistingStatus::Complete;
+            let name = one_line(ui, cd(&file.path, 16.0).color(if enabled { INK } else { INK_DIM }), (ui.available_width() - 190.0).max(40.0));
             let state = one_line(ui, cd(status.0, 13.0).color(status.1), 90.0);
             let size = one_line(ui, cd(human(file.size), 13.0).color(INK_DIM), 72.0);
-            let response = Self::row(ui, 32.0, egui::Sense::click(), |p, rect, hovered| {
+            let response = Self::row(ui, 32.0, if enabled { egui::Sense::click() } else { egui::Sense::hover() }, |p, rect, hovered| {
                 let center = rect.center().y;
-                paint_tick(p, Rect::from_center_size(pos2(rect.left() + 10.5, center), vec2(19.0, 19.0)), on, true, false, hovered);
-                p.galley(pos2(rect.left() + 27.0, center - name.size().y / 2.0), name.clone(), INK);
+                paint_tick(p, Rect::from_center_size(pos2(rect.left() + 10.5, center), vec2(19.0, 19.0)), on, enabled, false, hovered);
+                p.galley(pos2(rect.left() + 27.0, center - name.size().y / 2.0), name.clone(), if enabled { INK } else { INK_DIM });
                 p.galley(pos2(rect.right() - 165.0, center - state.size().y / 2.0), state.clone(), status.1);
                 p.galley(pos2(rect.right() - size.size().x - 4.0, center - size.size().y / 2.0), size.clone(), INK_DIM);
             });
-            if response.clicked() {
+            if enabled && response.clicked() {
                 toggled = Some((key, !on));
             }
             let tip = match file.status {
