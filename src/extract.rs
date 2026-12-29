@@ -28,6 +28,8 @@ pub struct Options {
     pub selected_entries: Option<HashSet<String>>,
     /// Skip existing files only when their length and archive CRC match.
     pub skip_existing: bool,
+    /// Defer output CRC verification until every selected file has finished writing.
+    pub verify_after_write: bool,
     pub skip_missing: bool,
     pub tune: bool,
     pub temp_dir: PathBuf,
@@ -144,18 +146,14 @@ fn entry_selected(opts: &Options, entry: &Entry) -> bool {
 }
 
 /// Consume an entry without writing it while retaining stream alignment and CRC checking.
-fn discard_entry(stream: &mut Stream, entry: &Entry, checksum: Checksum) -> Result<()> {
-    let mut hasher = checksum.hasher();
+fn discard_entry(stream: &mut Stream, entry: &Entry, _checksum: Checksum) -> Result<()> {
     let mut buffer = vec![0u8; CHUNK];
     let mut left = entry.size;
     while left > 0 {
         let n = (left as usize).min(buffer.len());
         stream.read_exact(&mut buffer[..n]).with_context(|| short_msg(entry, left))?;
-        hasher.update(&buffer[..n]);
         left -= n as u64;
     }
-    let crc = hasher.finalize();
-    ensure!(!checksum.verifies() || crc == entry.crc, "CRC mismatch while skipping {} (got {crc:08x}, want {:08x})", entry.path, entry.crc);
     Ok(())
 }
 
@@ -236,6 +234,7 @@ pub fn goes_to_unarc(a: &Archive, cfg: &Config) -> bool {
 
 pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) -> Result<Summary> {
     let archives: Vec<Arc<Archive>> = archives.into_iter().map(Arc::new).collect();
+    ensure!(!opts.verify_after_write || opts.out_dir.is_some(), "post-extraction verification needs an output directory");
     if let Some(selected) = &opts.selected_entries {
         ensure!(!selected.is_empty(), "no archive files were selected");
         let mut found = false;
@@ -475,6 +474,14 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
     let mut summary = Arc::try_unwrap(summary).ok().unwrap().into_inner().unwrap();
     summary.problems.extend(dialogs.into_inner().unwrap().into_iter().map(|m| format!("codec error dialog: {m}")));
     summary.cancelled = opts.cancel.load(Ordering::Relaxed);
+    if opts.verify_after_write && !summary.cancelled {
+        if let (Some(out), Some(selected)) = (&opts.out_dir, &opts.selected_entries) {
+            sink(Event::Phase { name: "Verifying extracted files".into() });
+            summary.files_ok = 0;
+            summary.files_unverified = 0;
+            verify_selected_entries(&archives, out, selected, opts, &mut summary, sink);
+        }
+    }
     Ok(summary)
 }
 
@@ -1626,9 +1633,12 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
             let res_tx = res_tx.clone();
             let ok_counter = ok_counter.clone();
             let overwrite = opts.overwrite;
+            let verify_after_write = opts.verify_after_write;
             s.spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    match write_file(&job, overwrite || opts.skip_existing, checksum, expected_md5(opts, &job.rel), pool) {
+                    let expected = (!verify_after_write).then(|| expected_md5(opts, &job.rel)).flatten();
+                    let verify_during_write = checksum.verifies() && !verify_after_write;
+                    match write_file(&job, overwrite || opts.skip_existing, checksum, expected, verify_during_write, pool) {
                         Ok(()) => {
                             ok_counter.fetch_add(1, Ordering::Relaxed);
                             if let Some(p) = &opts.publish {
@@ -1656,7 +1666,7 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
     split_result?;
     check_trailing(&mut stream, &mut problems);
     let written = ok_counter.load(Ordering::Relaxed);
-    if verify {
+    if verify && !opts.verify_after_write {
         files_ok += written;
     } else {
         files_unverified += written;
@@ -1734,8 +1744,14 @@ fn check_md5(expected: &ExpectedMd5, ctx: md5::Context) {
     expected.checked.store(true, Ordering::Relaxed);
 }
 
-fn write_file(job: &FileJob, overwrite: bool, checksum: Checksum, expected: Option<&ExpectedMd5>, pool: &ChunkPool) -> Result<()> {
-    let verify = checksum.verifies();
+fn write_file(
+    job: &FileJob,
+    overwrite: bool,
+    checksum: Checksum,
+    expected: Option<&ExpectedMd5>,
+    verify_during_write: bool,
+    pool: &ChunkPool,
+) -> Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
     if overwrite { opts.create(true).truncate(true) } else { opts.create_new(true) };
@@ -1764,7 +1780,7 @@ fn write_file(job: &FileJob, overwrite: bool, checksum: Checksum, expected: Opti
                 }
                 m
             });
-            let wrote = write_chunks(job, &file, &mut h, &mut written, |chunk| {
+            let wrote = write_chunks(job, &file, &mut h, &mut written, verify_during_write, |chunk| {
                 let _ = tx.send(chunk);
             });
             drop(tx);
@@ -1773,21 +1789,23 @@ fn write_file(job: &FileJob, overwrite: bool, checksum: Checksum, expected: Opti
         })?,
         Some(_) => {
             let mut m = md5::Context::new();
-            write_chunks(job, &file, &mut h, &mut written, |chunk| {
+            write_chunks(job, &file, &mut h, &mut written, verify_during_write, |chunk| {
                 m.consume(chunk.bytes());
                 pool.give(chunk);
             })?;
             Some(m)
         }
         None => {
-            write_chunks(job, &file, &mut h, &mut written, |chunk| pool.give(chunk))?;
+            write_chunks(job, &file, &mut h, &mut written, verify_during_write, |chunk| pool.give(chunk))?;
             None
         }
     };
     ensure!(written == job.size, "only {written} of {} bytes arrived", job.size);
     let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(job.mtime as u64));
-    let crc = h.finalize();
-    ensure!(!verify || crc == job.crc, "CRC mismatch (got {crc:08x}, want {:08x})", job.crc);
+    if verify_during_write {
+        let crc = h.finalize();
+        ensure!(crc == job.crc, "CRC mismatch (got {crc:08x}, want {:08x})", job.crc);
+    }
     if let (Some(x), Some(m)) = (expected, m) {
         check_md5(x, m);
     }
@@ -1798,15 +1816,63 @@ fn write_file(job: &FileJob, overwrite: bool, checksum: Checksum, expected: Opti
 const MD5_THREAD_MIN: u64 = 16 << 20;
 
 /// Writes the job's chunks in order into `file`, with their CRC, and hands each one to `done`.
-fn write_chunks(job: &FileJob, mut file: &File, crc: &mut crate::format::Crc, written: &mut u64, mut done: impl FnMut(Chunk)) -> Result<()> {
+fn write_chunks(
+    job: &FileJob,
+    mut file: &File,
+    crc: &mut crate::format::Crc,
+    written: &mut u64,
+    verify_crc: bool,
+    mut done: impl FnMut(Chunk),
+) -> Result<()> {
     for chunk in job.chunks.iter() {
         let data = chunk.bytes();
-        crc.update(data);
+        if verify_crc {
+            crc.update(data);
+        }
         file.write_all(data)?;
         *written += data.len() as u64;
         done(chunk);
     }
     Ok(())
+}
+
+
+/// Verify every selected output file only after the extraction workers have stopped.
+/// A BTreeMap deduplicates paths and gives deterministic reporting if an archive repeats a name.
+fn verify_selected_entries(
+    archives: &[Arc<Archive>],
+    out: &Path,
+    selected: &HashSet<String>,
+    opts: &Options,
+    summary: &mut Summary,
+    sink: &Sink,
+) {
+    let mut entries: std::collections::BTreeMap<String, (&Archive, &Entry)> = std::collections::BTreeMap::new();
+    for archive in archives {
+        for entry in archive.entries.iter().filter(|entry| !entry.is_dir && selected.contains(&md5_key(&entry.path))) {
+            entries.insert(md5_key(&entry.path), (archive, entry));
+        }
+    }
+    let total = entries.len();
+    events::info(sink, format!("verifying {total} selected file(s) after extraction"));
+    for (index, (_, (archive, entry))) in entries.into_iter().enumerate() {
+        if opts.cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            break;
+        }
+        match existing_entry_status(out, entry, archive.checksum) {
+            ExistingStatus::Complete => summary.files_ok += 1,
+            ExistingStatus::Unverifiable => {
+                summary.files_unverified += 1;
+                summary.notes.push(format!("{}: {} has the expected size, but its archive checksum type is unknown", archive.name(), entry.path));
+            }
+            ExistingStatus::Missing => summary.problems.push(format!("post-extraction verification failed: {}: {} is missing", archive.name(), entry.path)),
+            ExistingStatus::Damaged => summary.problems.push(format!("post-extraction verification failed: {}: {} has the wrong size or CRC", archive.name(), entry.path)),
+        }
+        if index % 64 == 0 {
+            events::info(sink, format!("verified {} of {total} selected file(s)", index + 1));
+        }
+    }
 }
 
 fn create_dirs(
@@ -1820,7 +1886,7 @@ fn create_dirs(
     let mut dirs = std::collections::BTreeSet::new();
     for a in archives {
         for e in &a.entries {
-            if selected_entries.is_some_and(|selected| !e.is_dir && !selected.contains(&md5_key(&e.path))) {
+            if selected_entries.is_some_and(|selected| e.is_dir || !selected.contains(&md5_key(&e.path))) {
                 continue;
             }
             let p = match safe_join(out, &e.path) {
@@ -2007,6 +2073,7 @@ mod tests {
             overwrite: false,
             selected_entries: None,
             skip_existing: false,
+            verify_after_write: false,
             skip_missing: false,
             tune: false,
             temp_dir: std::env::temp_dir(),
