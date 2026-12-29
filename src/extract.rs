@@ -475,11 +475,11 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
     summary.problems.extend(dialogs.into_inner().unwrap().into_iter().map(|m| format!("codec error dialog: {m}")));
     summary.cancelled = opts.cancel.load(Ordering::Relaxed);
     if opts.verify_after_write && !summary.cancelled {
-        if let (Some(out), Some(selected)) = (&opts.out_dir, &opts.selected_entries) {
+        if let Some(out) = &opts.out_dir {
             sink(Event::Phase { name: "Verifying extracted files".into() });
             summary.files_ok = 0;
             summary.files_unverified = 0;
-            verify_selected_entries(&archives, out, selected, opts, &mut summary, sink);
+            verify_selected_entries(&archives, out, opts.selected_entries.as_ref(), opts, &mut summary, sink);
         }
     }
     Ok(summary)
@@ -1842,14 +1842,14 @@ fn write_chunks(
 fn verify_selected_entries(
     archives: &[Arc<Archive>],
     out: &Path,
-    selected: &HashSet<String>,
+    selected: Option<&HashSet<String>>,
     opts: &Options,
     summary: &mut Summary,
     sink: &Sink,
 ) {
     let mut entries: std::collections::BTreeMap<String, (&Archive, &Entry)> = std::collections::BTreeMap::new();
     for archive in archives {
-        for entry in archive.entries.iter().filter(|entry| !entry.is_dir && selected.contains(&md5_key(&entry.path))) {
+        for entry in archive.entries.iter().filter(|entry| !entry.is_dir && selected.is_none_or(|paths| paths.contains(&md5_key(&entry.path)))) {
             entries.insert(md5_key(&entry.path), (archive, entry));
         }
     }
