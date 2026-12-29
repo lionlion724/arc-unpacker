@@ -645,6 +645,7 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
         publish: None,
         selected_entries: run.include.as_ref().map(|paths| paths.iter().map(|p| extract::md5_key(p)).collect()),
         skip_existing: run.skip_existing || run.include.is_some(),
+        verify_after_write: run.skip_existing || run.include.is_some(),
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();
