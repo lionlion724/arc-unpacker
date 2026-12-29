@@ -778,7 +778,7 @@ fn install_game(opts: &InstallOptions, sink: &Sink) -> Result<InstallReport> {
     }
 
     let mut md5_checked = 0;
-    if opts.verify_md5 {
+    if opts.verify_md5 && opts.selected_entries.is_none() {
         sink(Event::Phase { name: "Verifying archives".into() });
         md5_checked = verify_md5(&scan, None, &opts.cancel, &opts.skip_verify, sink)?;
     }
@@ -1070,7 +1070,7 @@ fn install_scripted(
         }
     };
     std::thread::scope(|threads| {
-        let check = opts.verify_md5.then(|| {
+        let check = (opts.verify_md5 && opts.selected_entries.is_none()).then(|| {
             threads.spawn(|| match verify_md5(scan, uses.as_ref(), &opts.cancel, &opts.skip_verify, sink) {
                 Ok(n) => n,
                 Err(e) => {
