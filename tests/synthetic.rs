@@ -1058,6 +1058,7 @@ fn selective_extract_repairs_only_selected_files_and_skips_complete_ones() {
         "--skip-existing",
     ]);
     assert!(output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("2 files CRC OK"), "post-extraction CRC verification was not reported: {}", text(&output));
     assert_eq!(std::fs::read(out.join("Data/good.bin")).unwrap(), good);
     assert_eq!(std::fs::read(out.join("Data/repaired.bin")).unwrap(), repaired);
     assert!(!out.join("Data/untouched.bin").exists());
