@@ -133,6 +133,12 @@ struct RunArgs {
     /// Skip blocks whose methods have no decoder instead of refusing to start.
     #[arg(long)]
     skip_missing: bool,
+    /// Extract only these archive-relative file paths (comma-separated, as shown by `list --files`).
+    #[arg(long, value_delimiter = ',')]
+    include: Option<Vec<String>>,
+    /// Skip existing files only when their size and archive CRC match; damaged files are replaced.
+    #[arg(long)]
+    skip_existing: bool,
     /// Benchmarking: save every codec's input in this folder, for `replay`.
     #[arg(long, hide = true, value_name = "FOLDER")]
     tee_dir: Option<PathBuf>,
@@ -538,6 +544,7 @@ fn install(a: InstallArgs) -> Result<()> {
             let joined = v.join(",");
             arc_unpack::install::parse_archive_names(&joined)
         }),
+        selected_entries: None,
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();
@@ -636,6 +643,8 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
         md5_prefix: String::new(),
         first_job_started: None,
         publish: None,
+        selected_entries: run.include.as_ref().map(|paths| paths.iter().map(|p| extract::md5_key(p)).collect()),
+        skip_existing: run.skip_existing || run.include.is_some(),
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();
