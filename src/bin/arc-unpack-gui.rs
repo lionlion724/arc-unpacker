@@ -1319,6 +1319,8 @@ impl App {
                 Some(Outcome::Done { .. }) => "INSTALLED".into(),
                 _ => "INSTALL FAILED".into(),
             }
+        } else if self.repair_mode {
+            "REPAIR FILES".into()
         } else {
             "PARTS LIST".into()
         };
@@ -1920,7 +1922,7 @@ impl App {
         };
         painter.rect_filled(button, 3, fill);
         let ink = if ready.can { ON_GREEN } else { INK_DIM };
-        let label = if ready.adding { "ADD TO INSTALLED GAME" } else { "INSTALL" };
+        let label = if ready.adding { "ADD TO INSTALLED GAME" } else if self.repair_mode { "REPAIR SELECTED FILES" } else { "INSTALL" };
         painter.text(button.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::new(30.0, cond()), ink);
         // The arrow, drawn: a shaft and a head.
         let (ax, ay) = (button.right() - 34.0, button.center().y);
