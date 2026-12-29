@@ -626,6 +626,7 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
         perf::tune_self();
     }
     let host_dir = std::env::current_exe()?.parent().map(PathBuf::from).unwrap_or_default();
+    let verify_after_write = out.is_some() && (run.skip_existing || run.include.is_some());
     let opts = extract::Options {
         out_dir: out,
         jobs: run.jobs,
@@ -645,7 +646,7 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
         publish: None,
         selected_entries: run.include.as_ref().map(|paths| paths.iter().map(|p| extract::md5_key(p)).collect()),
         skip_existing: run.skip_existing || run.include.is_some(),
-        verify_after_write: run.skip_existing || run.include.is_some(),
+        verify_after_write,
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();
