@@ -8,6 +8,7 @@ use crate::format::{Archive, Checksum, DataBlock, Entry};
 use crate::stage::{self, Ctx, Registry, Stream};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +24,10 @@ pub struct Options {
     pub jobs: usize,
     pub writers: usize,
     pub overwrite: bool,
+    /// Normalized archive-relative file paths to extract; None means every file.
+    pub selected_entries: Option<HashSet<String>>,
+    /// Skip existing files only when their length and archive CRC match.
+    pub skip_existing: bool,
     pub skip_missing: bool,
     pub tune: bool,
     pub temp_dir: PathBuf,
@@ -77,6 +82,81 @@ pub fn md5_key(rel: &str) -> String {
 
 pub fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// State of one archive entry at the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingStatus {
+    Missing,
+    Damaged,
+    Complete,
+    /// Same length, but the archive checksum kind is unknown, so this cannot be trusted.
+    Unverifiable,
+}
+
+/// Verify a destination file against both the archived size and CRC.
+/// An unknown checksum is deliberately not treated as complete.
+pub fn existing_entry_status(root: &Path, entry: &Entry, checksum: Checksum) -> ExistingStatus {
+    let path = match safe_join(root, &entry.path) {
+        Ok(path) => path,
+        Err(_) => return ExistingStatus::Damaged,
+    };
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ExistingStatus::Missing,
+        Err(_) => return ExistingStatus::Damaged,
+    };
+    if !metadata.file_type().is_file() || metadata.len() != entry.size {
+        return ExistingStatus::Damaged;
+    }
+    if !checksum.verifies() {
+        return ExistingStatus::Unverifiable;
+    }
+    let mut file = match File::open(&path) {
+        Ok(file) => file,
+        Err(_) => return ExistingStatus::Damaged,
+    };
+    let mut hasher = checksum.hasher();
+    let mut buffer = vec![0u8; CHUNK];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if total > entry.size {
+                    return ExistingStatus::Damaged;
+                }
+                hasher.update(&buffer[..n]);
+            }
+            Err(_) => return ExistingStatus::Damaged,
+        }
+    }
+    if total == entry.size && hasher.finalize() == entry.crc {
+        ExistingStatus::Complete
+    } else {
+        ExistingStatus::Damaged
+    }
+}
+
+fn entry_selected(opts: &Options, entry: &Entry) -> bool {
+    opts.selected_entries.as_ref().is_none_or(|selected| selected.contains(&md5_key(&entry.path)))
+}
+
+/// Consume an entry without writing it while retaining stream alignment and CRC checking.
+fn discard_entry(stream: &mut Stream, entry: &Entry, checksum: Checksum) -> Result<()> {
+    let mut hasher = checksum.hasher();
+    let mut buffer = vec![0u8; CHUNK];
+    let mut left = entry.size;
+    while left > 0 {
+        let n = (left as usize).min(buffer.len());
+        stream.read_exact(&mut buffer[..n]).with_context(|| short_msg(entry, left))?;
+        hasher.update(&buffer[..n]);
+        left -= n as u64;
+    }
+    let crc = hasher.finalize();
+    ensure!(!checksum.verifies() || crc == entry.crc, "CRC mismatch while skipping {} (got {crc:08x}, want {:08x})", entry.path, entry.crc);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -156,6 +236,22 @@ pub fn goes_to_unarc(a: &Archive, cfg: &Config) -> bool {
 
 pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) -> Result<Summary> {
     let archives: Vec<Arc<Archive>> = archives.into_iter().map(Arc::new).collect();
+    if let Some(selected) = &opts.selected_entries {
+        ensure!(!selected.is_empty(), "no archive files were selected");
+        let mut found = false;
+        for archive in &archives {
+            let matches = archive.entries.iter().any(|entry| !entry.is_dir && selected.contains(&md5_key(&entry.path)));
+            found |= matches;
+            if matches {
+                ensure!(
+                    archive.unlisted.is_none() && !goes_to_unarc(archive, cfg),
+                    "{} requires unarc.dll, which extracts the whole archive; per-file selection is not safe for this archive",
+                    archive.name()
+                );
+            }
+        }
+        ensure!(found, "none of the selected file paths are present in the supplied archives");
+    }
     if opts.tune {
         crate::helpers::place_xtool_timer(&cfg.codec_dir(), &opts.host_dir);
     }
@@ -166,6 +262,9 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
     // Blocks without data that have empty files to make (make_empty_files).
     let mut empties = Vec::new();
     for a in &archives {
+        if opts.selected_entries.as_ref().is_some_and(|selected| !a.entries.iter().any(|e| !e.is_dir && selected.contains(&md5_key(&e.path)))) {
+            continue;
+        }
         if goes_to_unarc(a, cfg) {
             if let Some(why) = &a.unlisted {
                 events::info(sink, format!("{}: {why}: unarc.dll extracts it whole", a.name()));
@@ -186,9 +285,12 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
             if !has_data(b) {
                 // Not decoded, so its method needs no decoder. Its folders are made with all
                 // the others (create_dirs).
-                if a.entries[b.entries()].iter().any(|e| !e.is_dir) {
+                if a.entries[b.entries()].iter().any(|e| !e.is_dir && entry_selected(opts, e)) {
                     empties.push(Job { archive: a.clone(), kind: JobKind::Block(i) });
                 }
+                continue;
+            }
+            if !a.entries[b.entries()].iter().any(|e| !e.is_dir && entry_selected(opts, e)) {
                 continue;
             }
             let m = cfg.missing(&b.method);
@@ -230,7 +332,7 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
         ));
     }
     if let Some(out) = &opts.out_dir {
-        create_dirs(&archives, out, opts.overwrite, &mut summary)?;
+        create_dirs(&archives, out, opts.overwrite, opts.selected_entries.as_ref(), &mut summary)?;
     }
     make_empty_files(&empties, opts, sink, &mut summary);
 
@@ -288,7 +390,7 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
                         f.store(true, Ordering::Relaxed);
                     }
                     let label = job.label();
-                    let marker = opts.done_dir.as_ref().map(|d| d.join(job.marker()));
+                    let marker = opts.selected_entries.is_none().then(|| opts.done_dir.as_ref().map(|d| d.join(job.marker()))).flatten();
                     if marker.as_ref().is_some_and(|m| m.is_file()) {
                         events::info(sink, format!("{label}: already extracted by an earlier run, skipping"));
                         summary.lock().unwrap().skipped += 1;
@@ -389,7 +491,7 @@ fn make_empty_files(jobs: &[Job], opts: &Options, sink: &Sink, summary: &mut Sum
             return;
         }
         let label = job.label();
-        let marker = opts.done_dir.as_ref().map(|d| d.join(job.marker()));
+        let marker = opts.selected_entries.is_none().then(|| opts.done_dir.as_ref().map(|d| d.join(job.marker()))).flatten();
         if marker.as_ref().is_some_and(|m| m.is_file()) {
             events::info(sink, format!("{label}: already extracted by an earlier run, skipping"));
             summary.skipped += 1;
@@ -1481,6 +1583,10 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
     let Some(out_dir) = &opts.out_dir else {
         let mut buf = vec![0u8; CHUNK];
         for e in entries.iter().filter(|e| !e.is_dir) {
+            if !entry_selected(opts, e) {
+                discard_entry(&mut stream, e, checksum)?;
+                continue;
+            }
             let mut h = checksum.hasher();
             let expected = expected_md5(opts, &e.path);
             let mut m = expected.map(|_| md5::Context::new());
@@ -1522,7 +1628,7 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
             let overwrite = opts.overwrite;
             s.spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    match write_file(&job, overwrite, checksum, expected_md5(opts, &job.rel), pool) {
+                    match write_file(&job, overwrite || opts.skip_existing, checksum, expected_md5(opts, &job.rel), pool) {
                         Ok(()) => {
                             ok_counter.fetch_add(1, Ordering::Relaxed);
                             if let Some(p) = &opts.publish {
@@ -1541,7 +1647,7 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
             });
         }
         drop(job_rx);
-        let r = feed_files(&mut stream, entries, first, out_dir, &job_tx, pool);
+        let r = feed_files(&mut stream, entries, first, out_dir, &job_tx, pool, opts, checksum);
         drop(job_tx);
         r
     });
@@ -1558,8 +1664,23 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
     Ok(BlockResult { files_ok, files_unverified, problems, codecs: Vec::new() })
 }
 
-fn feed_files(stream: &mut Stream, entries: &[Entry], first: usize, out_dir: &Path, job_tx: &Sender<FileJob>, pool: &ChunkPool) -> Result<()> {
+fn feed_files(
+    stream: &mut Stream,
+    entries: &[Entry],
+    first: usize,
+    out_dir: &Path,
+    job_tx: &Sender<FileJob>,
+    pool: &ChunkPool,
+    opts: &Options,
+    checksum: Checksum,
+) -> Result<()> {
     for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
+        if !entry_selected(opts, e)
+            || (opts.skip_existing && existing_entry_status(out_dir, e, checksum) == ExistingStatus::Complete)
+        {
+            discard_entry(stream, e, checksum)?;
+            continue;
+        }
         let path = safe_join(out_dir, &e.path)?;
         let (tx, rx) = bounded::<Chunk>(4);
         job_tx
@@ -1688,11 +1809,20 @@ fn write_chunks(job: &FileJob, mut file: &File, crc: &mut crate::format::Crc, wr
     Ok(())
 }
 
-fn create_dirs(archives: &[Arc<Archive>], out: &Path, _overwrite: bool, summary: &mut Summary) -> Result<()> {
+fn create_dirs(
+    archives: &[Arc<Archive>],
+    out: &Path,
+    _overwrite: bool,
+    selected_entries: Option<&HashSet<String>>,
+    summary: &mut Summary,
+) -> Result<()> {
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     let mut dirs = std::collections::BTreeSet::new();
     for a in archives {
         for e in &a.entries {
+            if selected_entries.is_some_and(|selected| !e.is_dir && !selected.contains(&md5_key(&e.path))) {
+                continue;
+            }
             let p = match safe_join(out, &e.path) {
                 Ok(p) => p,
                 Err(err) => {
@@ -1875,6 +2005,8 @@ mod tests {
             jobs: 1,
             writers,
             overwrite: false,
+            selected_entries: None,
+            skip_existing: false,
             skip_missing: false,
             tune: false,
             temp_dir: std::env::temp_dir(),
