@@ -1502,6 +1502,12 @@ impl App {
     /// files that already match the archive CRC are left unchecked.
     fn repair_rows(&mut self, ui: &mut egui::Ui) {
         use egui::{Rect, Stroke, pos2, vec2};
+        let check_key = (self.selected.clone(), self.target.trim().to_string(), self.only_archives.trim().to_string(), self.repair_mode);
+        if self.checking.is_some() || self.checked_for.as_ref() != Some(&check_key) {
+            ui.add_space(12.0);
+            ui.label(cd("CHECKING EXISTING FILES…", 18.0).color(INK_DIM));
+            return;
+        }
         let Some(check) = self.check.clone() else {
             ui.add_space(12.0);
             ui.label(cd("CHECKING EXISTING FILES…", 18.0).color(INK_DIM));
@@ -2158,6 +2164,11 @@ impl App {
         r.dim = self.checking.is_some() && self.check_started.elapsed() > Duration::from_millis(150);
         let Some(c) = &self.check else { return r };
         if self.repair_mode {
+            let check_key = (self.selected.clone(), self.target.trim().to_string(), self.only_archives.trim().to_string(), self.repair_mode);
+            if self.checking.is_some() || self.checked_for.as_ref() != Some(&check_key) {
+                r.problem = Some((WARN, "Updating the archive file list; wait for the current selection to finish checking.".into()));
+                return r;
+            }
             let chosen: Vec<&RepairEntry> = c.repair_files.iter()
                 .filter(|file| self.repair_selected.contains(&repair_entry_key(file)))
                 .collect();
