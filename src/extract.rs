@@ -119,7 +119,7 @@ pub fn existing_entry_status(root: &Path, entry: &Entry, checksum: Checksum) -> 
         Err(_) => return ExistingStatus::Damaged,
     };
     let mut hasher = checksum.hasher();
-    let mut buffer = vec![0u8; CHUNK];
+    let mut buffer = vec![0u8; 1 << 20];
     let mut total = 0u64;
     loop {
         match file.read(&mut buffer) {
@@ -146,8 +146,7 @@ fn entry_selected(opts: &Options, entry: &Entry) -> bool {
 }
 
 /// Consume an entry without writing it while retaining stream alignment and CRC checking.
-fn discard_entry(stream: &mut Stream, entry: &Entry, _checksum: Checksum) -> Result<()> {
-    let mut buffer = vec![0u8; CHUNK];
+fn discard_entry(stream: &mut Stream, entry: &Entry, buffer: &mut [u8]) -> Result<()> {
     let mut left = entry.size;
     while left > 0 {
         let n = (left as usize).min(buffer.len());
@@ -1591,7 +1590,7 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
         let mut buf = vec![0u8; CHUNK];
         for e in entries.iter().filter(|e| !e.is_dir) {
             if !entry_selected(opts, e) {
-                discard_entry(&mut stream, e, checksum)?;
+                discard_entry(&mut stream, e, &mut buf)?;
                 continue;
             }
             let mut h = checksum.hasher();
@@ -1683,12 +1682,13 @@ fn feed_files(
     pool: &ChunkPool,
     opts: &Options,
     checksum: Checksum,
-) -> Result<()> {
+ ) -> Result<()> {
+    let mut discard_buf = vec![0u8; CHUNK];
     for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
         if !entry_selected(opts, e)
             || (opts.skip_existing && existing_entry_status(out_dir, e, checksum) == ExistingStatus::Complete)
         {
-            discard_entry(stream, e, checksum)?;
+            discard_entry(stream, e, &mut discard_buf)?;
             continue;
         }
         let path = safe_join(out_dir, &e.path)?;
