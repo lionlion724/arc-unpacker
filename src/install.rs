@@ -621,6 +621,7 @@ fn run_role(
         md5_prefix: String::new(),
         selected_entries: selected_entries.clone(),
         skip_existing: selected_entries.is_some(),
+        verify_after_write: selected_entries.is_some(),
         first_job_started: None,
         publish: None,
     };
@@ -3021,6 +3022,7 @@ impl ScriptRunner<'_> {
             md5_prefix: prefix.unwrap_or_default(),
             selected_entries: None,
             skip_existing: false,
+            verify_after_write: false,
             first_job_started: None,
             publish: None,
         }
