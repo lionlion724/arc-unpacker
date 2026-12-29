@@ -951,6 +951,8 @@ fn cancel_stops_a_running_block() {
         jobs: 1,
         writers: 1,
         overwrite: false,
+        selected_entries: None,
+        skip_existing: false,
         skip_missing: false,
         tune: false,
         temp_dir: std::env::temp_dir(),
@@ -987,6 +989,8 @@ fn resume_skips_finished_jobs() {
         jobs: 2,
         writers: 2,
         overwrite,
+        selected_entries: None,
+        skip_existing: false,
         skip_missing: false,
         tune: false,
         temp_dir: std::env::temp_dir(),
@@ -1011,6 +1015,75 @@ fn resume_skips_finished_jobs() {
     let s2 = arc_unpack::extract::run(vec![arc_unpack::format::Archive::open(&path).unwrap()], &cfg, &opts(false), &sink).unwrap();
     assert!(s2.problems.is_empty(), "{:?}", s2.problems);
     assert_eq!(s2.skipped, 5);
+}
+
+
+/// File-level repair: a verified existing file is left untouched, a truncated file is replaced,
+/// and unchecked archive entries are consumed from the decoded stream but never written.
+#[test]
+fn selective_extract_repairs_only_selected_files_and_skips_complete_ones() {
+    let env = Env::new();
+    let good = b"already complete";
+    let repaired = b"restore this entire file";
+    let untouched = b"must not be extracted";
+    let path = env.write_archive(
+        "select.arc",
+        vec![B {
+            method: "storing",
+            files: vec![
+                file("Data/good.bin", good.to_vec()),
+                file("Data/repaired.bin", repaired.to_vec()),
+                file("Data/untouched.bin", untouched.to_vec()),
+            ],
+            encode: |data| data,
+        }],
+        true,
+    );
+    let out = env.p("out");
+    std::fs::create_dir_all(out.join("Data")).unwrap();
+    std::fs::write(out.join("Data/good.bin"), good).unwrap();
+    std::fs::write(out.join("Data/repaired.bin"), b"partial").unwrap();
+
+    let output = env.run(&[
+        "extract",
+        "select.arc",
+        "-o",
+        "out",
+        "-c",
+        "codecs.toml",
+        "--include",
+        "Data/good.bin,Data/repaired.bin",
+        "--skip-existing",
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(std::fs::read(out.join("Data/good.bin")).unwrap(), good);
+    assert_eq!(std::fs::read(out.join("Data/repaired.bin")).unwrap(), repaired);
+    assert!(!out.join("Data/untouched.bin").exists());
+}
+
+/// A same-size file is not considered complete when its CRC differs from the archive.
+#[test]
+fn existing_entry_status_checks_crc_not_just_size() {
+    let env = Env::new();
+    let wanted = b"correct bytes";
+    let path = env.write_archive(
+        "crc.arc",
+        vec![B { method: "storing", files: vec![file("file.bin", wanted.to_vec())], encode: |data| data }],
+        true,
+    );
+    let archive = arc_unpack::format::Archive::open(&path).unwrap();
+    let out = env.p("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("file.bin"), b"wrong bytes!!").unwrap();
+    assert_eq!(
+        arc_unpack::extract::existing_entry_status(&out, &archive.entries[0], archive.checksum),
+        arc_unpack::extract::ExistingStatus::Damaged
+    );
+    std::fs::write(out.join("file.bin"), wanted).unwrap();
+    assert_eq!(
+        arc_unpack::extract::existing_entry_status(&out, &archive.entries[0], archive.checksum),
+        arc_unpack::extract::ExistingStatus::Complete
+    );
 }
 
 /// Blocks whose files are all empty, as FreeArc 0.67's unarc treats them (Unarc/ArcProcess.h,
@@ -1088,6 +1161,8 @@ fn resume_skips_finished_blocks_without_data() {
         jobs: 2,
         writers: 2,
         overwrite: false,
+        selected_entries: None,
+        skip_existing: false,
         skip_missing: false,
         tune: false,
         temp_dir: std::env::temp_dir(),
