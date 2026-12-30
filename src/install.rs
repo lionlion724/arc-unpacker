@@ -103,9 +103,12 @@ pub struct InstallOptions {
     pub only_archives: Option<Vec<String>>,
     /// Archive-relative file paths to extract in selective repair mode; None = normal install.
     pub selected_entries: Option<Vec<String>>,
-    /// Skip files (and whole archives) whose output is already complete on disk: the size and
-    /// archive CRC match, or the repack's MD5 list confirms them. Damaged files are replaced.
+    /// Skip files (and whole archives) whose output is already complete on disk: name and exact
+    /// size match by default. Damaged or partial files are replaced.
     pub skip_existing: bool,
+    /// With `skip_existing`: verify existing files fully (size + archive CRC, or the repack's
+    /// MD5 list) instead of checking only name and size.
+    pub verify_existing: bool,
 }
 
 #[derive(Default)]
@@ -624,6 +627,7 @@ fn run_role(
         md5_prefix: String::new(),
         selected_entries: selected_entries.clone(),
         skip_existing: opts.skip_existing || selected_entries.is_some(),
+        verify_existing: opts.verify_existing || selected_entries.is_some(),
         verify_after_write: selected_entries.is_some(),
         first_job_started: None,
         publish: None,
@@ -3026,6 +3030,7 @@ impl ScriptRunner<'_> {
             md5_prefix: prefix.unwrap_or_default(),
             selected_entries: None,
             skip_existing: false,
+            verify_existing: false,
             verify_after_write: false,
             first_job_started: None,
             publish: None,
@@ -3337,6 +3342,7 @@ impl ScriptRunner<'_> {
             && stage.is_none()
             && !staged
             && (out == self.app || path_inside(out, &self.app));
+        eopts.verify_existing = eopts.skip_existing && self.opts.verify_existing;
         eopts.publish = publish.as_ref().map(|(_, p)| p.clone());
         std::fs::create_dir_all(&eopts.temp_dir)?;
         let s = extract::run(vec![a], &cfg, &eopts, self.sink)?;

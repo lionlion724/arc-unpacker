@@ -1273,6 +1273,7 @@ fn extract_as_the_cli(cfg: &Path, out: &Path, jobs: usize, archive: &Path) -> Re
         overwrite: true,
         selected_entries: None,
         skip_existing: false,
+        verify_existing: false,
         verify_after_write: false,
         skip_missing: false,
         stall_timeout: 600,

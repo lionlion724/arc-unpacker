@@ -922,6 +922,7 @@ impl App {
             only_archives,
             selected_entries,
             skip_existing: false,
+            verify_existing: false,
         };
         self.desktop_asked = opts.desktop_shortcut;
         let done_ctx = ctx.clone();

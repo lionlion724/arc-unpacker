@@ -26,8 +26,12 @@ pub struct Options {
     pub overwrite: bool,
     /// Normalized archive-relative file paths to extract; None means every file.
     pub selected_entries: Option<HashSet<String>>,
-    /// Skip existing files only when their length and archive CRC match.
+    /// Skip existing files (and whole jobs) that are complete on disk: by name and exact size
+    /// by default, or fully verified when `verify_existing` is set.
     pub skip_existing: bool,
+    /// With `skip_existing`: verify existing files fully (size + archive CRC, or the repack's
+    /// MD5 list when the archive checksum is unknown) instead of checking name and size only.
+    pub verify_existing: bool,
     /// Defer output CRC verification until every selected file has finished writing.
     pub verify_after_write: bool,
     pub skip_missing: bool,
@@ -145,9 +149,20 @@ fn entry_selected(opts: &Options, entry: &Entry) -> bool {
     opts.selected_entries.as_ref().is_none_or(|selected| selected.contains(&md5_key(&entry.path)))
 }
 
-/// Whether `entry` is already on disk complete: the archived size and CRC match, or (when the
-/// archive's checksum kind is unknown) the repack's MD5 list confirms it.
+/// Whether the named file exists at the destination as a regular file with the archived size.
+/// Cheap: one metadata call, no data read.
+fn file_has_archived_size(out: &Path, entry: &Entry) -> bool {
+    let Ok(path) = safe_join(out, &entry.path) else { return false };
+    std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file() && m.len() == entry.size)
+}
+
+/// Whether `entry` is already on disk complete. By default this checks only the name and exact
+/// size. With `verify_existing`, the archived size and CRC must match, or (when the archive's
+/// checksum kind is unknown) the repack's MD5 list must confirm the file.
 fn entry_complete_on_disk(checksum: Checksum, out: &Path, entry: &Entry, opts: &Options) -> bool {
+    if !opts.verify_existing {
+        return file_has_archived_size(out, entry);
+    }
     match existing_entry_status(out, entry, checksum) {
         ExistingStatus::Complete => true,
         ExistingStatus::Unverifiable => expected_md5(opts, &entry.path).is_some_and(|x| {
@@ -1091,6 +1106,9 @@ struct BlockResult {
     files_unverified: u64,
     problems: Vec<String>,
     codecs: Vec<CodecCpu>,
+    /// Decoding stopped after the last file this block still needed (later files were already
+    /// complete on disk, so the decoders were torn down early).
+    stopped_early: bool,
 }
 
 /// Counts decoded bytes coming out of the last stage (for the stall watchdog), and reports
@@ -1181,11 +1199,12 @@ fn run_block(archive: &Archive, block: &DataBlock, cfg: &Config, opts: &Options,
 
     let entries = &archive.entries[block.entries()];
     let split = split(output, entries, block.first_entry, opts, archive.checksum).with_context(|| format!("decode {}", block.method));
-    done.store(true, Ordering::Relaxed);
-    let _ = watchdog.join();
-    if split.is_err() {
+    let stopped_early = matches!(&split, Ok(r) if r.stopped_early);
+    if split.is_err() || stopped_early {
         reg.kill_all();
     }
+    done.store(true, Ordering::Relaxed);
+    let _ = watchdog.join();
     let split = if opts.cancel.load(Ordering::Relaxed) {
         Err(anyhow!("cancelled"))
     } else if stalled.load(Ordering::Relaxed) {
@@ -1202,8 +1221,13 @@ fn run_block(archive: &Archive, block: &DataBlock, cfg: &Config, opts: &Options,
     match split {
         Ok(mut r) => {
             // Stage errors after a fully verified split (e.g. a codec complaining about trailing
-            // bytes) are reported but don't invalidate the files.
-            r.problems.extend(stage_errs.iter().map(|e| format!("{e:#}")));
+            // bytes) are reported but don't invalidate the files. When decoding stopped early on
+            // purpose, codecs were killed during teardown: those errors are expected.
+            if !r.stopped_early {
+                r.problems.extend(stage_errs.iter().map(|e| format!("{e:#}")));
+            } else {
+                events::info(sink, format!("{}: all needed files done, stopped decoding", archive.name()));
+            }
             r.codecs = codecs;
             Ok(r)
         }
@@ -1523,7 +1547,7 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
     }
     let files = if archive.unlisted.is_some() { unarc_file_count(&named, opts.out_dir.as_deref()) } else { archive.entries.iter().filter(|e| !e.is_dir).count() as u64 };
     let codecs = vec![CodecCpu { label: "unarc.dll".into(), cpu_secs: cpu, wall_secs: wall }];
-    Ok(BlockResult { files_ok: files, files_unverified: 0, problems, codecs })
+    Ok(BlockResult { files_ok: files, files_unverified: 0, problems, codecs, stopped_early: false })
 }
 
 /// How many of the entries unarc.dll named (its "filename" callback, once per entry) are files.
@@ -1682,14 +1706,24 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
             }
         }
         check_trailing(&mut stream, &mut problems);
-        return Ok(BlockResult { files_ok, files_unverified, problems, codecs: Vec::new() });
+        return Ok(BlockResult { files_ok, files_unverified, problems, codecs: Vec::new(), stopped_early: false });
+    };
+
+    // Which selected files are already complete on disk (name + size, or fully verified).
+    let complete: Vec<bool> = if opts.skip_existing {
+        entries
+            .iter()
+            .map(|e| !e.is_dir && entry_selected(opts, e) && entry_complete_on_disk(checksum, out_dir, e, opts))
+            .collect()
+    } else {
+        vec![false; entries.len()]
     };
 
     // Small queue: each queued file can hold up to 4 chunks, so this bounds memory.
     let (job_tx, job_rx) = bounded::<FileJob>(opts.writers.max(1) * 2);
     let (res_tx, res_rx) = unbounded::<Result<String, String>>();
     let ok_counter = Arc::new(AtomicU64::new(0));
-    let split_result = std::thread::scope(|s| -> Result<()> {
+    let split_result = std::thread::scope(|s| -> Result<bool> {
         for _ in 0..opts.writers.max(1) {
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
@@ -1719,21 +1753,23 @@ fn split_with(mut stream: Stream, entries: &[Entry], first: usize, opts: &Option
             });
         }
         drop(job_rx);
-        let r = feed_files(&mut stream, entries, first, out_dir, &job_tx, pool, opts, checksum);
+        let r = feed_files(&mut stream, entries, first, out_dir, &job_tx, pool, opts, checksum, &complete);
         drop(job_tx);
         r
     });
     drop(res_tx);
     problems.extend(res_rx.iter().filter_map(|r| r.err()));
-    split_result?;
-    check_trailing(&mut stream, &mut problems);
+    let stopped_early = split_result?;
+    if !stopped_early {
+        check_trailing(&mut stream, &mut problems);
+    }
     let written = ok_counter.load(Ordering::Relaxed);
     if verify && !opts.verify_after_write {
         files_ok += written;
     } else {
         files_unverified += written;
     }
-    Ok(BlockResult { files_ok, files_unverified, problems, codecs: Vec::new() })
+    Ok(BlockResult { files_ok, files_unverified, problems, codecs: Vec::new(), stopped_early })
 }
 
 fn feed_files(
@@ -1745,12 +1781,23 @@ fn feed_files(
     pool: &ChunkPool,
     opts: &Options,
     checksum: Checksum,
- ) -> Result<()> {
+    complete: &[bool],
+) -> Result<bool> {
+    // The last file that still needs writing. Files after it are already complete on disk, so
+    // there is no reason to decode them: stop the stream right after this file's bytes arrive.
+    let last_needed = entries
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(i, e)| !e.is_dir && entry_selected(opts, e) && !complete[*i])
+        .map(|(i, _)| i);
+    let Some(last_needed) = last_needed else { return Ok(true) };
     let mut discard_buf = vec![0u8; CHUNK];
-    for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
-        if !entry_selected(opts, e)
-            || (opts.skip_existing && existing_entry_status(out_dir, e, checksum) == ExistingStatus::Complete)
-        {
+    for (i, e) in entries.iter().enumerate() {
+        if e.is_dir {
+            continue;
+        }
+        if !entry_selected(opts, e) || complete[i] {
             discard_entry(stream, e, &mut discard_buf)?;
             continue;
         }
@@ -1767,8 +1814,11 @@ fn feed_files(
             tx.send(chunk).map_err(|_| anyhow!("writer for {} stopped", e.path))?;
             left -= n as u64;
         }
+        if i == last_needed {
+            return Ok(true);
+        }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn short_msg(e: &Entry, left: u64) -> String {
@@ -2154,6 +2204,7 @@ mod tests {
             overwrite: false,
             selected_entries: None,
             skip_existing: false,
+            verify_existing: false,
             verify_after_write: false,
             skip_missing: false,
             tune: false,
