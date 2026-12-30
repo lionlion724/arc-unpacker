@@ -493,6 +493,24 @@ fn part_labels(a: &Analysis, selected: &BTreeSet<String>) -> String {
 }
 
 /// What the current selection needs from the folder and the disk.
+#[derive(Clone)]
+struct RepairEntry {
+    archive: String,
+    path: String,
+    size: u64,
+    status: arc_unpack::extract::ExistingStatus,
+}
+
+fn repair_entry_key(entry: &RepairEntry) -> String {
+    format!("{}|{}", entry.archive.to_ascii_lowercase(), arc_unpack::extract::md5_key(&entry.path))
+}
+
+fn selected_repair_need(check: &Check, selected: &BTreeSet<String>) -> u64 {
+    check.repair_files.iter()
+        .filter(|file| selected.contains(&repair_entry_key(file)) && file.status != arc_unpack::extract::ExistingStatus::Complete)
+        .fold(0u64, |sum, file| sum.saturating_add(file.size))
+}
+
 #[derive(Default, Clone)]
 struct Check {
     missing: Vec<String>,
@@ -505,13 +523,45 @@ struct Check {
     archives: usize,
     /// Adding parts: the game installed in the chosen folder, or why it isn't usable.
     installed: Option<Result<install::InstalledGame, String>>,
+    /// Every listable game file and whether it is complete in the destination.
+    repair_files: Vec<RepairEntry>,
 }
 
-fn check(a: &Analysis, selected: &BTreeSet<String>, target: &str, only_archives: Option<&[String]>) -> Check {
+fn check(
+    a: &Analysis,
+    selected: &BTreeSet<String>,
+    target: &str,
+    only_archives: Option<&[String]>,
+    repair_mode: bool,
+) -> Check {
     let target_path = Path::new(target.trim());
+    // CRC-scan existing game files only when repair mode is open. Normal installer preflight
+    // must not hash the whole installed game unnecessarily.
+    let repair_files: Vec<RepairEntry> = if repair_mode {
+        a.scan.archives.iter()
+            .filter(|scanned| scanned.role == install::Role::Game && install::archive_wanted(&scanned.archive.path, only_archives))
+            .flat_map(|scanned| {
+                scanned.archive.entries.iter()
+                    .filter(|entry| !entry.is_dir)
+                    .map(|entry| RepairEntry {
+                        archive: scanned.archive.name(),
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        status: if target.trim().is_empty() {
+                            arc_unpack::extract::ExistingStatus::Missing
+                        } else {
+                            arc_unpack::extract::existing_entry_status(target_path, entry, scanned.archive.checksum)
+                        },
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (Some(inno), Some(script), Some(exe)) = (&a.inno, &a.script, &a.setup_exe) else {
         let (need, _) = install::install_need(&a.scan, None, only_archives, Some(target_path).filter(|p| !p.as_os_str().is_empty()));
-        return Check { need, ..Default::default() };
+        return Check { need, repair_files, ..Default::default() };
     };
     match ss::plan_with(inno, script, exe, &a.repack, Path::new("C:\\arc-unpack-plan"), Some(selected.clone())) {
         Ok(plan) => {
@@ -522,9 +572,9 @@ fn check(a: &Analysis, selected: &BTreeSet<String>, target: &str, only_archives:
                 Some(names) => pf.needed.iter().filter(|p| install::archive_wanted(p, Some(names))).count(),
                 None => pf.needed.len(),
             };
-            Check { missing: pf.missing, need, steps: plan.steps.len(), error: plan.error, parts: plan.parts, archives, installed }
+            Check { missing: pf.missing, need, steps: plan.steps.len(), error: plan.error, parts: plan.parts, archives, installed, repair_files }
         }
-        Err(e) => Check { error: Some(format!("{e:#}")), ..Default::default() },
+        Err(e) => Check { error: Some(format!("{e:#}")), repair_files, ..Default::default() },
     }
 }
 
@@ -607,8 +657,8 @@ struct App {
     analyzing: Option<(String, Receiver<Result<Analysis, String>>)>,
     selected: BTreeSet<String>,
     check: Option<Check>,
-    checking: Option<((BTreeSet<String>, String, String), Receiver<Check>)>,
-    checked_for: Option<(BTreeSet<String>, String, String)>,
+    checking: Option<((BTreeSet<String>, String, String, bool), Receiver<Check>)>,
+    checked_for: Option<(BTreeSet<String>, String, String, bool)>,
     /// `--select`: the parts to tick once the repack is read.
     preset: Option<BTreeSet<String>>,
     /// The parts being added to an installed game (for the result's title), if that's the run.
@@ -621,6 +671,10 @@ struct App {
     skip_check: bool,
     /// Only these archives (comma-separated names); empty = all. See `--archives`.
     only_archives: String,
+    /// Show per-file archive CRC status and repair only checked entries.
+    repair_mode: bool,
+    /// Keys of repair entries currently checked in the file list.
+    repair_selected: BTreeSet<String>,
     /// Optional `--cache-dir` (codec temp folder); empty = `%LOCALAPPDATA%\arc-unpack`.
     cache_dir: String,
     /// Install the runtimes this PC is missing after the game (opt-in: it downloads).
@@ -681,6 +735,8 @@ impl App {
             ram_limit_gb: flags.ram_limit.map_or_else(default_ram_limit_gb, |gb| gb.clamp(2, physical_ram_gb())),
             skip_check: false,
             only_archives: String::new(),
+            repair_mode: false,
+            repair_selected: BTreeSet::new(),
             cache_dir: String::new(),
             // As FitGirl's installer, which ticks DirectX and Visual C++ (only offered when missing).
             install_runtimes: true,
@@ -770,11 +826,15 @@ impl App {
                 self.analyzed = Some(path.clone());
             }
         }
-        let key = (self.selected.clone(), self.target.trim().to_string(), self.only_archives.trim().to_string());
+        let key = (self.selected.clone(), self.target.trim().to_string(), self.only_archives.trim().to_string(), self.repair_mode);
         if let Some((for_key, rx)) = &self.checking
             && let Ok(c) = rx.try_recv()
         {
             if *for_key == key {
+                self.repair_selected = c.repair_files.iter()
+                    .filter(|file| file.status != arc_unpack::extract::ExistingStatus::Complete)
+                    .map(repair_entry_key)
+                    .collect();
                 self.check = Some(c);
                 self.checked_for = Some(for_key.clone());
             }
@@ -787,9 +847,9 @@ impl App {
         {
             let (tx, rx) = unbounded();
             let only = install::parse_archive_names(&key.2);
-            let (a, sel, target, c) = (a.clone(), key.0.clone(), key.1.clone(), ctx.clone());
+            let (a, sel, target, repair_mode, c) = (a.clone(), key.0.clone(), key.1.clone(), key.3, ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(check(&a, &sel, &target, only.as_deref()));
+                let _ = tx.send(check(&a, &sel, &target, only.as_deref(), repair_mode));
                 c.request_repaint();
             });
             self.checking = Some((key, rx));
@@ -817,7 +877,7 @@ impl App {
             let _ = etx.send(e);
             repaint.request_repaint();
         });
-        let script = matches!(&self.analysis, Some(Ok(a)) if a.script.is_some());
+        let script = !self.repair_mode && matches!(&self.analysis, Some(Ok(a)) if a.script.is_some());
         self.adding = match (&self.analysis, &self.check) {
             (Some(Ok(a)), Some(c)) if c.parts.only_optional => Some(part_labels(a, &self.selected)),
             _ => None,
@@ -826,12 +886,22 @@ impl App {
             let t = self.cache_dir.trim();
             if t.is_empty() { install::default_cache_dir() } else { PathBuf::from(t) }
         };
+        let (selected_entries, only_archives) = if self.repair_mode {
+            let chosen: Vec<&RepairEntry> = self.check.as_ref().map(|check| {
+                check.repair_files.iter().filter(|file| self.repair_selected.contains(&repair_entry_key(file))).collect()
+            }).unwrap_or_default();
+            let paths = chosen.iter().map(|file| file.path.clone()).collect::<Vec<_>>();
+            let archives = chosen.iter().map(|file| file.archive.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            (Some(paths), install::parse_archive_names(&archives.join(",")))
+        } else {
+            (None, install::parse_archive_names(&self.only_archives))
+        };
         let opts = InstallOptions {
             repack_dir: PathBuf::from(self.repack.trim()),
             target_dir: PathBuf::from(self.target.trim()),
             cache_dir: cache,
             config: None,
-            verify_md5: !self.skip_check,
+            verify_md5: !self.skip_check && !self.repair_mode,
             jobs: 3,
             heavy_jobs: if self.limit_ram { 1 } else { 2 },
             writers: 8,
@@ -844,12 +914,15 @@ impl App {
             dry_run: false,
             script,
             components: script.then(|| self.selected.iter().cloned().collect()),
-            runtimes: self.install_runtimes && self.adding.is_none(),
+            runtimes: !self.repair_mode && self.install_runtimes && self.adding.is_none(),
             memory_limit: self.limit_ram.then(|| (self.ram_limit_gb.max(1) as u64) << 30),
-            uninstaller: true,
-            desktop_shortcut: self.create_shortcut && self.adding.is_none(),
-            start_menu: self.start_menu && self.adding.is_none(),
-            only_archives: install::parse_archive_names(&self.only_archives),
+            uninstaller: !self.repair_mode,
+            desktop_shortcut: !self.repair_mode && self.create_shortcut && self.adding.is_none(),
+            start_menu: !self.repair_mode && self.start_menu && self.adding.is_none(),
+            only_archives,
+            selected_entries,
+            skip_existing: false,
+            verify_existing: false,
         };
         self.desktop_asked = opts.desktop_shortcut;
         let done_ctx = ctx.clone();
@@ -1260,6 +1333,8 @@ impl App {
                 Some(Outcome::Done { .. }) => "INSTALLED".into(),
                 _ => "INSTALL FAILED".into(),
             }
+        } else if self.repair_mode {
+            "REPAIR FILES".into()
         } else {
             "PARTS LIST".into()
         };
@@ -1328,6 +1403,10 @@ impl App {
     /// and says so on hover; a pick-one group's parts get round boxes.
     fn part_rows(&mut self, ui: &mut egui::Ui) {
         use egui::{Rect, Stroke, pos2, vec2};
+        if self.repair_mode {
+            self.repair_rows(ui);
+            return;
+        }
         let Some(Ok(a)) = self.analysis.clone() else {
             match &self.analysis {
                 Some(Err(e)) => {
@@ -1417,6 +1496,98 @@ impl App {
                 self.selected.insert(name);
             } else {
                 self.selected.remove(&name);
+            }
+        }
+    }
+
+    /// Archive file checklist used by repair mode. Missing/damaged entries start checked;
+    /// files that already match the archive CRC are left unchecked.
+    fn repair_rows(&mut self, ui: &mut egui::Ui) {
+        use egui::{Rect, Stroke, pos2, vec2};
+        let check_key = (self.selected.clone(), self.target.trim().to_string(), self.only_archives.trim().to_string(), self.repair_mode);
+        if self.checking.is_some() || self.checked_for.as_ref() != Some(&check_key) {
+            ui.add_space(12.0);
+            ui.label(cd("CHECKING EXISTING FILES…", 18.0).color(INK_DIM));
+            return;
+        }
+        let Some(check) = self.check.clone() else {
+            ui.add_space(12.0);
+            ui.label(cd("CHECKING EXISTING FILES…", 18.0).color(INK_DIM));
+            return;
+        };
+        if check.repair_files.is_empty() {
+            ui.add_space(12.0);
+            ui.label(cd("NO LISTABLE GAME FILES IN THE SELECTED ARCHIVES.", 17.0).color(INK_DIM));
+            ui.add_space(6.0);
+            ui.label(cd("Use ONLY ARCHIVES on the right to choose fg-01.bin, or clear it to list all archives.", 15.0).color(INK_DIM));
+            return;
+        }
+        let selected = self.repair_selected.len();
+        let missing = check.repair_files.iter().filter(|f| f.status != arc_unpack::extract::ExistingStatus::Complete).count();
+        ui.horizontal(|ui| {
+            let select = ui.add(egui::Label::new(cd("SELECT MISSING / DAMAGED", 15.0).color(ACCENT)).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if select.clicked() {
+                self.repair_selected = check.repair_files.iter()
+                    .filter(|file| file.status != arc_unpack::extract::ExistingStatus::Complete)
+                    .map(repair_entry_key)
+                    .collect();
+            }
+            ui.add_space(16.0);
+            let clear = ui.add(egui::Label::new(cd("CLEAR", 15.0).color(INK_DIM)).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if clear.clicked() {
+                self.repair_selected.clear();
+            }
+        });
+        ui.label(cd(format!("{} files · {} need attention · {} checked", count(check.repair_files.len() as u64), count(missing as u64), count(selected as u64)), 14.0).color(INK_DIM));
+        ui.add_space(5.0);
+
+        let mut current_archive = String::new();
+        let mut toggled: Option<(String, bool)> = None;
+        for file in &check.repair_files {
+            if file.archive != current_archive {
+                current_archive.clone_from(&file.archive);
+                let header = one_line(ui, cd(file.archive.to_uppercase(), 17.0).color(ACCENT), ui.available_width());
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), egui::Sense::hover());
+                ui.painter().galley(pos2(rect.left(), rect.center().y - header.size().y / 2.0), header, ACCENT);
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, HAIR));
+            }
+            let key = repair_entry_key(file);
+            let on = self.repair_selected.contains(&key);
+            let status = match file.status {
+                arc_unpack::extract::ExistingStatus::Missing => ("MISSING", BAD),
+                arc_unpack::extract::ExistingStatus::Damaged => ("DAMAGED", BAD),
+                arc_unpack::extract::ExistingStatus::Complete => ("OK", ACCENT),
+                arc_unpack::extract::ExistingStatus::Unverifiable => ("CRC UNKNOWN", WARN),
+            };
+            let enabled = file.status != arc_unpack::extract::ExistingStatus::Complete;
+            let name = one_line(ui, cd(&file.path, 16.0).color(if enabled { INK } else { INK_DIM }), (ui.available_width() - 190.0).max(40.0));
+            let state = one_line(ui, cd(status.0, 13.0).color(status.1), 90.0);
+            let size = one_line(ui, cd(human(file.size), 13.0).color(INK_DIM), 72.0);
+            let response = Self::row(ui, 32.0, if enabled { egui::Sense::click() } else { egui::Sense::hover() }, |p, rect, hovered| {
+                let center = rect.center().y;
+                paint_tick(p, Rect::from_center_size(pos2(rect.left() + 10.5, center), vec2(19.0, 19.0)), on, enabled, false, hovered);
+                p.galley(pos2(rect.left() + 27.0, center - name.size().y / 2.0), name.clone(), if enabled { INK } else { INK_DIM });
+                p.galley(pos2(rect.right() - 165.0, center - state.size().y / 2.0), state.clone(), status.1);
+                p.galley(pos2(rect.right() - size.size().x - 4.0, center - size.size().y / 2.0), size.clone(), INK_DIM);
+            });
+            if enabled && response.clicked() {
+                toggled = Some((key, !on));
+            }
+            let tip = match file.status {
+                arc_unpack::extract::ExistingStatus::Missing => "No existing file; it will be extracted.",
+                arc_unpack::extract::ExistingStatus::Damaged => "Size or CRC differs from the archive; it will be replaced.",
+                arc_unpack::extract::ExistingStatus::Complete => "Existing file matches the archive CRC and size; it will be skipped.",
+                arc_unpack::extract::ExistingStatus::Unverifiable => "The archive checksum type is unknown; this file will be rewritten rather than trusted.",
+            };
+            response.on_hover_text(format!("{}\n{} · {}", file.path, tip, file.archive));
+        }
+        if let Some((key, checked)) = toggled {
+            if checked {
+                self.repair_selected.insert(key);
+            } else {
+                self.repair_selected.remove(&key);
             }
         }
     }
@@ -1662,7 +1833,10 @@ impl App {
             self.path_row(ui, Field::Repack, "FROM", busy);
             self.path_row(ui, Field::Target, "TO", busy);
             let dash = || cd("—", 21.0).color(INK_DIM);
-            let need = check.as_ref().map(|c| cd(human(c.need), 21.0).color(INK)).unwrap_or_else(dash);
+            let need = check.as_ref().map(|c| {
+            let bytes = if self.repair_mode { selected_repair_need(c, &self.repair_selected) } else { c.need };
+            cd(human(bytes), 21.0).color(INK)
+        }).unwrap_or_else(dash);
             Self::kv_row(ui, "WEIGHT", need.into(), 35.0);
             let free = if target.is_empty() { None } else { self.free_space() };
             let short = matches!((&check, free), (Some(c), Some(f)) if c.need + (1 << 30) > f);
@@ -1769,7 +1943,7 @@ impl App {
         };
         painter.rect_filled(button, 3, fill);
         let ink = if ready.can { ON_GREEN } else { INK_DIM };
-        let label = if ready.adding { "ADD TO INSTALLED GAME" } else { "INSTALL" };
+        let label = if ready.adding { "ADD TO INSTALLED GAME" } else if self.repair_mode { "REPAIR SELECTED FILES" } else { "INSTALL" };
         painter.text(button.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::new(30.0, cond()), ink);
         // The arrow, drawn: a shaft and a head.
         let (ax, ay) = (button.right() - 34.0, button.center().y);
@@ -1899,13 +2073,20 @@ impl App {
                 *value = !*value;
             }
         };
-        if shortcuts > 0 {
+        row(
+            ui,
+            &mut self.repair_mode,
+            "Repair individual files",
+            true,
+            "Show each listable game-archive file with its current CRC status. Missing/damaged files are selected by default; only checked paths are written.",
+        );
+        if shortcuts > 0 && !self.repair_mode {
             row(ui, &mut self.create_shortcut, if shortcuts == 1 { "Create a desktop shortcut" } else { "Create desktop shortcuts" }, true, "");
         }
-        if menu_entries > 0 {
+        if menu_entries > 0 && !self.repair_mode {
             row(ui, &mut self.start_menu, if menu_entries == 1 { "Create a Start menu entry" } else { "Create Start menu entries" }, true, "");
         }
-        if !runtimes.is_empty() {
+        if !runtimes.is_empty() && !self.repair_mode {
             let names = arc_unpack::runtimes::labels(&runtimes);
             row(
                 ui,
@@ -1984,6 +2165,29 @@ impl App {
         let free = self.free_space();
         r.dim = self.checking.is_some() && self.check_started.elapsed() > Duration::from_millis(150);
         let Some(c) = &self.check else { return r };
+        if self.repair_mode {
+            let check_key = (self.selected.clone(), self.target.trim().to_string(), self.only_archives.trim().to_string(), self.repair_mode);
+            if self.checking.is_some() || self.checked_for.as_ref() != Some(&check_key) {
+                r.problem = Some((WARN, "Updating the archive file list; wait for the current selection to finish checking.".into()));
+                return r;
+            }
+            let chosen: Vec<&RepairEntry> = c.repair_files.iter()
+                .filter(|file| self.repair_selected.contains(&repair_entry_key(file)))
+                .collect();
+            if chosen.is_empty() {
+                r.problem = Some((WARN, "Check the missing or damaged files you want to repair.".into()));
+            } else if self.target.trim().is_empty() {
+                r.problem = Some((BAD, "Choose the game folder to repair.".into()));
+            } else {
+                let need = selected_repair_need(c, &self.repair_selected);
+                if free.is_some_and(|f| f <= need + (1 << 30)) {
+                    r.problem = Some((BAD, format!("Needs {}, but only {} is free on {}", human(need), human(free.unwrap_or(0)), drive_of(self.target.trim()))));
+                } else {
+                    r.can = true;
+                }
+            }
+            return r;
+        }
         let fits = free.is_none_or(|f| f > c.need + (1 << 30));
         r.adding = c.parts.only_optional;
         if let (true, Some(Err(e))) = (r.adding, &c.installed) {

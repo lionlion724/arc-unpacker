@@ -133,6 +133,17 @@ struct RunArgs {
     /// Skip blocks whose methods have no decoder instead of refusing to start.
     #[arg(long)]
     skip_missing: bool,
+    /// Extract only these archive-relative file paths (comma-separated, as shown by `list --files`).
+    #[arg(long, value_delimiter = ',')]
+    include: Option<Vec<String>>,
+    /// Skip existing files whose name and exact size match the archive (damaged or partial
+    /// files are replaced). Fast: no existing file is read or hashed.
+    #[arg(long)]
+    skip_existing: bool,
+    /// With --skip-existing: verify existing files fully (size + archive CRC, or the repack's
+    /// MD5 list) instead of checking only name and size. Slower: reads every existing file.
+    #[arg(long)]
+    verify_existing: bool,
     /// Benchmarking: save every codec's input in this folder, for `replay`.
     #[arg(long, hide = true, value_name = "FOLDER")]
     tee_dir: Option<PathBuf>,
@@ -411,6 +422,14 @@ struct InstallArgs {
     writers: usize,
     #[arg(long)]
     overwrite: bool,
+    /// Resume: skip archives and files whose output is already complete on disk (name and
+    /// exact size match by default). Damaged or partial files are replaced.
+    #[arg(long)]
+    skip_existing: bool,
+    /// With --skip-existing: verify existing files fully (size + archive CRC, or the repack's
+    /// MD5 list) instead of checking only name and size. Slower: reads every existing file.
+    #[arg(long)]
+    verify_existing: bool,
     #[arg(long, default_value_t = 600)]
     stall_timeout: u64,
     #[arg(long)]
@@ -485,7 +504,7 @@ fn install(a: InstallArgs) -> Result<()> {
             args.extend(["--tee-dir".into(), abs(d).display().to_string()]);
         }
         for (flag, on) in
-            [("--no-verify", a.no_verify), ("--overwrite", a.overwrite), ("--no-tune", a.no_tune), ("--no-script", a.no_script), ("--runtimes", a.runtimes), ("--no-uninstaller", a.no_uninstaller), ("--shortcuts", a.shortcuts)]
+            [("--no-verify", a.no_verify), ("--overwrite", a.overwrite), ("--skip-existing", a.skip_existing), ("--verify-existing", a.verify_existing), ("--no-tune", a.no_tune), ("--no-script", a.no_script), ("--runtimes", a.runtimes), ("--no-uninstaller", a.no_uninstaller), ("--shortcuts", a.shortcuts)]
         {
             if on {
                 args.push(flag.into());
@@ -538,6 +557,9 @@ fn install(a: InstallArgs) -> Result<()> {
             let joined = v.join(",");
             arc_unpack::install::parse_archive_names(&joined)
         }),
+        selected_entries: None,
+        skip_existing: a.skip_existing,
+        verify_existing: a.verify_existing,
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();
@@ -619,6 +641,7 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
         perf::tune_self();
     }
     let host_dir = std::env::current_exe()?.parent().map(PathBuf::from).unwrap_or_default();
+    let verify_after_write = out.is_some() && run.include.is_some();
     let opts = extract::Options {
         out_dir: out,
         jobs: run.jobs,
@@ -636,6 +659,10 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
         md5_prefix: String::new(),
         first_job_started: None,
         publish: None,
+        selected_entries: run.include.as_ref().map(|paths| paths.iter().map(|p| extract::md5_key(p)).collect()),
+        skip_existing: run.skip_existing || run.include.is_some(),
+        verify_existing: run.verify_existing || run.include.is_some(),
+        verify_after_write,
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();

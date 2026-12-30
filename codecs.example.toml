@@ -27,6 +27,11 @@ cls = 'cls-lolz_x64.dll'
 # Keep the single-threaded final decoder on P-cores (hybrid Intel CPUs).
 performance_cores = true
 
+# Single-threaded CLS codecs with small fixed memory decode faster when several blocks run
+# at once. Mark one light so it is not limited to --heavy-jobs (2 by default). Oodle codecs
+# named cls-oodle*.dll / cls-oo2*.dll are already treated as light.
+# heavy = false
+
 # --- Alias: one name standing for another chain ------------------------------------
 [methods.rzs]
 alias = 'razor'

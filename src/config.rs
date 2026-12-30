@@ -55,6 +55,10 @@ pub struct MethodSpec {
     /// Keep this codec on the fastest core class (P-cores on hybrid CPUs).
     #[serde(default)]
     pub performance_cores: bool,
+    /// Override how many of these blocks may decode at once: `false` marks the codec light
+    /// (single-threaded, modest memory), so several run beside the heavy jobs; `true` always
+    /// counts it as memory-heavy. Without it, a big block of an unknown CLS codec is heavy.
+    pub heavy: Option<bool>,
     /// The file the decoder creates in its working folder when `cmd` names no {output} and its
     /// stdout isn't the data (arc.ini `datafile`; NanoZip's `nz.exe x {input}.nz` recreates the
     /// name it packed, "$$arcdatafile$$.tmp").
