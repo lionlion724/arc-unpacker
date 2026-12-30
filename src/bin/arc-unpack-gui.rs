@@ -921,6 +921,7 @@ impl App {
             start_menu: !self.repair_mode && self.start_menu && self.adding.is_none(),
             only_archives,
             selected_entries,
+            skip_existing: false,
         };
         self.desktop_asked = opts.desktop_shortcut;
         let done_ctx = ctx.clone();

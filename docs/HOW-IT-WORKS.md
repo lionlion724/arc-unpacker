@@ -159,6 +159,7 @@ To measure a single codec: run `test`, `extract` or `install` with `--tee-dir <f
 |---|---|
 | `--components a,b` | `install`: components to install (default: the installer's defaults plus downloaded optional parts). Optional parts left out aren't installed; without the base game's component, the parts are added to the game already in the target folder. |
 | `--archives a.bin,b.bin` | `install`: only extract these archives by file name (see *Finish selected archives only*). Other game extracts are skipped; temp/codec archives the script needs still unpack. Prefetch is off. Passed through when relaunching elevated. |
+| `--skip-existing` | `install`: resume from the files already on disk. An archive or block whose output files are all complete (size and archive CRC match, or the repack's MD5 list confirms them) is skipped without decoding; damaged or missing files are extracted again. Prefetch is off. Passed through when relaunching elevated. |
 | `--cache-dir FOLDER` | `install`: where prepared codecs, script temps and progress markers go (default `%LOCALAPPDATA%\arc-unpack`). Use a drive with free space if C: is tight. In the window: **Cache folder**. |
 | `--no-verify` | `install`: skip the MD5 check of the downloaded archives. |
 | `--no-script` | `install`: don't run the installer's script; extract every archive into the target. |

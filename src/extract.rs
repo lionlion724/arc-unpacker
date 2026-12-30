@@ -145,6 +145,36 @@ fn entry_selected(opts: &Options, entry: &Entry) -> bool {
     opts.selected_entries.as_ref().is_none_or(|selected| selected.contains(&md5_key(&entry.path)))
 }
 
+/// Whether `entry` is already on disk complete: the archived size and CRC match, or (when the
+/// archive's checksum kind is unknown) the repack's MD5 list confirms it.
+fn entry_complete_on_disk(checksum: Checksum, out: &Path, entry: &Entry, opts: &Options) -> bool {
+    match existing_entry_status(out, entry, checksum) {
+        ExistingStatus::Complete => true,
+        ExistingStatus::Unverifiable => expected_md5(opts, &entry.path).is_some_and(|x| {
+            safe_join(out, &entry.path)
+                .ok()
+                .and_then(|p| md5_of_file(&p).ok())
+                .is_some_and(|d| d == x.md5)
+        }),
+        ExistingStatus::Missing | ExistingStatus::Damaged => false,
+    }
+}
+
+/// True when every file this job would write is already on disk and complete. With
+/// `--skip-existing`, the job is skipped without decoding (resume from the output files).
+fn job_already_complete(job: &Job, opts: &Options) -> bool {
+    let Some(out) = &opts.out_dir else { return false };
+    let checksum = job.archive.checksum;
+    let entries: Vec<&Entry> = match job.kind {
+        JobKind::Block(i) => job.archive.entries[job.archive.blocks[i].entries()]
+            .iter()
+            .filter(|e| !e.is_dir && entry_selected(opts, e))
+            .collect(),
+        JobKind::Unarc => job.archive.entries.iter().filter(|e| !e.is_dir && entry_selected(opts, e)).collect(),
+    };
+    !entries.is_empty() && entries.iter().all(|e| entry_complete_on_disk(checksum, out, e, opts))
+}
+
 /// Consume an entry without writing it while retaining stream alignment and CRC checking.
 fn discard_entry(stream: &mut Stream, entry: &Entry, buffer: &mut [u8]) -> Result<()> {
     let mut left = entry.size;
@@ -391,6 +421,20 @@ pub fn run(archives: Vec<Archive>, cfg: &Config, opts: &Options, sink: &Sink) ->
                     let marker = opts.selected_entries.is_none().then(|| opts.done_dir.as_ref().map(|d| d.join(job.marker()))).flatten();
                     if marker.as_ref().is_some_and(|m| m.is_file()) {
                         events::info(sink, format!("{label}: already extracted by an earlier run, skipping"));
+                        summary.lock().unwrap().skipped += 1;
+                        drop(slot);
+                        if heavy {
+                            queue.lock().unwrap().heavy_running -= 1;
+                            wake.notify_all();
+                        }
+                        continue;
+                    }
+                    if opts.skip_existing && job_already_complete(&job, opts) {
+                        events::info(sink, format!("{label}: output files already complete on disk, skipping"));
+                        if let Some(m) = &marker {
+                            let _ = std::fs::create_dir_all(m.parent().unwrap());
+                            let _ = std::fs::write(m, "0 files\n");
+                        }
                         summary.lock().unwrap().skipped += 1;
                         drop(slot);
                         if heavy {
@@ -737,6 +781,10 @@ fn method_is_heavy_with(chain: &str, block_size: u64, cfg: &Config, limit: Optio
     // 0.5 GB for d512; reverse-engineered), so several can run beside the heavy jobs.
     const SINGLE: [&str; 3] = ["lolzi", "lolzx", "lolz"];
     crate::method::parse_chain(chain).iter().any(|m| {
+        // An explicit `heavy = true/false` for this method in codecs.toml wins.
+        if let Some(heavy) = cfg.methods.get(&m.name).and_then(|s| s.heavy) {
+            return heavy;
+        }
         let name = m.name.to_ascii_lowercase();
         if hungry(&name) || m.params.iter().any(|p| hungry(p) || lolz_inside(p)) {
             return true;
@@ -755,6 +803,21 @@ fn method_is_heavy_with(chain: &str, block_size: u64, cfg: &Config, limit: Optio
         // mpzz (OGGRE, cls-mpzz.dll): x86, so it runs in the 32-bit host (at most 4 GB of address
         // space), and single-threaded: like lolzi, light unless a RAM limit is set.
         if name == "mpzz" {
+            return limit.is_some();
+        }
+        // Oodle CLS codecs (oo2core, cls-oodle.dll / cls-oo2*.dll): single-threaded per block
+        // and small fixed memory: light unless a RAM limit is set, so several blocks decode at
+        // once. A different DLL name can use `heavy = false` in codecs.toml.
+        let oodle = cfg.resolve(&m.full()).is_ok_and(|st| {
+            Config::flatten(&st).iter().any(|s| match &s.codec {
+                crate::config::Codec::Cls { dll, .. } => {
+                    let n = dll.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                    n.contains("oodle") || n.contains("oo2")
+                }
+                _ => false,
+            })
+        });
+        if oodle {
             return limit.is_some();
         }
         if name == "srep" {
@@ -1978,6 +2041,24 @@ mod tests {
         // Plain FreeArc methods never are.
         assert!(!method_is_heavy("dispack070+delta+lzma:96mb", 8 * gb, &cfg));
         assert!(!method_is_heavy("storing", 50 * gb, &cfg));
+    }
+
+    /// Oodle CLS codecs decode in one thread, so big blocks run beside the heavy jobs; a
+    /// codecs.toml `heavy = false` makes any other CLS codec light too.
+    #[test]
+    fn oodle_and_heavy_override_are_light() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cls-oo2.dll"), b"x").unwrap();
+        std::fs::write(dir.path().join("cls-custom.dll"), b"x").unwrap();
+        std::fs::write(dir.path().join("cls-other.dll"), b"x").unwrap();
+        let path = dir.path().join("codecs.toml");
+        std::fs::write(&path, "[methods.custom]\ncls = 'cls-custom.dll'\nheavy = false\n").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        let gb = 1u64 << 30;
+        assert!(!method_is_heavy_with("oo2", 4 * gb, &cfg, None));
+        assert!(method_is_heavy_with("oo2", 4 * gb, &cfg, Some(8 * gb)));
+        assert!(!method_is_heavy_with("custom", 4 * gb, &cfg, None));
+        assert!(method_is_heavy_with("other", 4 * gb, &cfg, None));
     }
 
     #[test]

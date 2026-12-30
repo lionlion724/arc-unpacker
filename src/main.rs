@@ -417,6 +417,10 @@ struct InstallArgs {
     writers: usize,
     #[arg(long)]
     overwrite: bool,
+    /// Resume: skip archives and files whose output is already complete on disk (size and
+    /// archive CRC match, or the repack's MD5 list confirms them). Damaged files are replaced.
+    #[arg(long)]
+    skip_existing: bool,
     #[arg(long, default_value_t = 600)]
     stall_timeout: u64,
     #[arg(long)]
@@ -491,7 +495,7 @@ fn install(a: InstallArgs) -> Result<()> {
             args.extend(["--tee-dir".into(), abs(d).display().to_string()]);
         }
         for (flag, on) in
-            [("--no-verify", a.no_verify), ("--overwrite", a.overwrite), ("--no-tune", a.no_tune), ("--no-script", a.no_script), ("--runtimes", a.runtimes), ("--no-uninstaller", a.no_uninstaller), ("--shortcuts", a.shortcuts)]
+            [("--no-verify", a.no_verify), ("--overwrite", a.overwrite), ("--skip-existing", a.skip_existing), ("--no-tune", a.no_tune), ("--no-script", a.no_script), ("--runtimes", a.runtimes), ("--no-uninstaller", a.no_uninstaller), ("--shortcuts", a.shortcuts)]
         {
             if on {
                 args.push(flag.into());
@@ -545,6 +549,7 @@ fn install(a: InstallArgs) -> Result<()> {
             arc_unpack::install::parse_archive_names(&joined)
         }),
         selected_entries: None,
+        skip_existing: a.skip_existing,
     };
     let started = Instant::now();
     let (sink, term) = arc_unpack::progress::terminal();

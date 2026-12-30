@@ -103,6 +103,9 @@ pub struct InstallOptions {
     pub only_archives: Option<Vec<String>>,
     /// Archive-relative file paths to extract in selective repair mode; None = normal install.
     pub selected_entries: Option<Vec<String>>,
+    /// Skip files (and whole archives) whose output is already complete on disk: the size and
+    /// archive CRC match, or the repack's MD5 list confirms them. Damaged files are replaced.
+    pub skip_existing: bool,
 }
 
 #[derive(Default)]
@@ -620,7 +623,7 @@ fn run_role(
         md5,
         md5_prefix: String::new(),
         selected_entries: selected_entries.clone(),
-        skip_existing: selected_entries.is_some(),
+        skip_existing: opts.skip_existing || selected_entries.is_some(),
         verify_after_write: selected_entries.is_some(),
         first_job_started: None,
         publish: None,
@@ -1186,6 +1189,7 @@ fn run_scripted(
         Some(p)
             if !parts.only_optional
                 && opts.only_archives.is_none()
+                && !opts.skip_existing
                 && std::env::var_os("ARC_UNPACK_NO_PREFETCH").is_none() =>
         {
             plan_prefetches(p, &abs(&opts.repack_dir), &target, &staging)
@@ -3327,6 +3331,12 @@ impl ScriptRunner<'_> {
             .flatten();
         let dest = stage.clone().unwrap_or_else(|| out.to_path_buf());
         let mut eopts = self.options(dest, base.is_none().then_some(out), self.opts.cancel.clone());
+        // Resume from files already on disk: only straight into the game folder (no staging).
+        eopts.skip_existing = self.opts.skip_existing
+            && base.is_none()
+            && stage.is_none()
+            && !staged
+            && (out == self.app || path_inside(out, &self.app));
         eopts.publish = publish.as_ref().map(|(_, p)| p.clone());
         std::fs::create_dir_all(&eopts.temp_dir)?;
         let s = extract::run(vec![a], &cfg, &eopts, self.sink)?;
