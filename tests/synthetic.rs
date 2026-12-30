@@ -1066,6 +1066,65 @@ fn selective_extract_repairs_only_selected_files_and_skips_complete_ones() {
     assert!(!out.join("Data/untouched.bin").exists());
 }
 
+/// Resume by name: inside one solid block, a file whose name exists on disk is skipped
+/// without a size check and left untouched; the next missing file is extracted; decoding
+/// stops after the last missing file (the file after it is never decoded or written).
+#[test]
+fn skip_existing_matches_names_in_a_solid_block_and_stops_after_the_last_missing_file() {
+    let env = Env::new();
+    let first = pseudo_random(40_000, 31);
+    let missing = b"this file is missing\n".repeat(500);
+    let last = pseudo_random(60_000, 32);
+    let path = env.write_archive(
+        "solid.arc",
+        vec![B {
+            method: "lzma:d8m",
+            files: vec![
+                file("Data/first.bin", first.clone()),
+                file("Data/missing.txt", missing.clone()),
+                file("Data/last.bin", last.clone()),
+            ],
+            encode: lzma_raw,
+        }],
+        true,
+    );
+    let out = env.p("out");
+    std::fs::create_dir_all(out.join("Data")).unwrap();
+    // Both existing files have the wrong size on purpose: only the name matters.
+    std::fs::write(out.join("Data/first.bin"), b"kept as-is").unwrap();
+    std::fs::write(out.join("Data/last.bin"), b"kept too").unwrap();
+    let output = env.run(&["extract", path.to_str().unwrap(), "-o", "out", "-c", "codecs.toml", "--skip-existing"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(std::fs::read(out.join("Data/first.bin")).unwrap(), b"kept as-is", "existing wrong-size file was replaced");
+    assert_eq!(std::fs::read(out.join("Data/last.bin")).unwrap(), b"kept too", "file after the last missing one was replaced");
+    assert_eq!(std::fs::read(out.join("Data/missing.txt")).unwrap(), missing);
+    assert!(text(&output).contains("stopped decoding"), "decoding did not stop after the last missing file: {}", text(&output));
+}
+
+/// A block whose files all exist on disk by name is skipped before its codec runs. The codec
+/// here (`failnow`) exits with an error if anything tries to start it, so success proves that
+/// no decoding happened.
+#[test]
+fn skip_existing_does_not_decode_a_block_whose_file_names_all_exist() {
+    let env = Env::new();
+    let path = env.write_archive(
+        "all-exist.arc",
+        vec![B {
+            method: "failnow",
+            files: vec![file("Data/kept.bin", b"archive bytes".to_vec())],
+            encode: |data| data,
+        }],
+        true,
+    );
+    let out = env.p("out");
+    std::fs::create_dir_all(out.join("Data")).unwrap();
+    std::fs::write(out.join("Data/kept.bin"), b"already here").unwrap();
+    let output = env.run(&["extract", path.to_str().unwrap(), "-o", "out", "-c", "codecs.toml", "--skip-existing"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(std::fs::read(out.join("Data/kept.bin")).unwrap(), b"already here");
+    assert!(!text(&output).contains("simulated codec failure"), "the codec was started: {}", text(&output));
+}
+
 /// A same-size file is not considered complete when its CRC differs from the archive.
 #[test]
 fn existing_entry_status_checks_crc_not_just_size() {

@@ -136,12 +136,12 @@ struct RunArgs {
     /// Extract only these archive-relative file paths (comma-separated, as shown by `list --files`).
     #[arg(long, value_delimiter = ',')]
     include: Option<Vec<String>>,
-    /// Skip existing files whose name and exact size match the archive (damaged or partial
-    /// files are replaced). Fast: no existing file is read or hashed.
+    /// Skip existing files whose name matches the archive, whatever their size. Fast: no
+    /// existing file is read, hashed or size-checked.
     #[arg(long)]
     skip_existing: bool,
     /// With --skip-existing: verify existing files fully (size + archive CRC, or the repack's
-    /// MD5 list) instead of checking only name and size. Slower: reads every existing file.
+    /// MD5 list) instead of matching the name only. Slower: reads every existing file.
     #[arg(long)]
     verify_existing: bool,
     /// Benchmarking: save every codec's input in this folder, for `replay`.
@@ -422,12 +422,12 @@ struct InstallArgs {
     writers: usize,
     #[arg(long)]
     overwrite: bool,
-    /// Resume: skip archives and files whose output is already complete on disk (name and
-    /// exact size match by default). Damaged or partial files are replaced.
+    /// Resume: skip archives and files whose output file name already exists on disk,
+    /// whatever its size.
     #[arg(long)]
     skip_existing: bool,
     /// With --skip-existing: verify existing files fully (size + archive CRC, or the repack's
-    /// MD5 list) instead of checking only name and size. Slower: reads every existing file.
+    /// MD5 list) instead of matching the name only. Slower: reads every existing file.
     #[arg(long)]
     verify_existing: bool,
     #[arg(long, default_value_t = 600)]

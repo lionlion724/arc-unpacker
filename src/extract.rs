@@ -26,11 +26,11 @@ pub struct Options {
     pub overwrite: bool,
     /// Normalized archive-relative file paths to extract; None means every file.
     pub selected_entries: Option<HashSet<String>>,
-    /// Skip existing files (and whole jobs) that are complete on disk: by name and exact size
-    /// by default, or fully verified when `verify_existing` is set.
+    /// Skip existing files (and whole jobs) that are already on disk: by file name only by
+    /// default, or fully verified when `verify_existing` is set.
     pub skip_existing: bool,
     /// With `skip_existing`: verify existing files fully (size + archive CRC, or the repack's
-    /// MD5 list when the archive checksum is unknown) instead of checking name and size only.
+    /// MD5 list when the archive checksum is unknown) instead of matching the name only.
     pub verify_existing: bool,
     /// Defer output CRC verification until every selected file has finished writing.
     pub verify_after_write: bool,
@@ -149,19 +149,20 @@ fn entry_selected(opts: &Options, entry: &Entry) -> bool {
     opts.selected_entries.as_ref().is_none_or(|selected| selected.contains(&md5_key(&entry.path)))
 }
 
-/// Whether the named file exists at the destination as a regular file with the archived size.
-/// Cheap: one metadata call, no data read.
-fn file_has_archived_size(out: &Path, entry: &Entry) -> bool {
+/// Whether a regular file with this entry's relative path exists at the destination.
+/// Cheap: one metadata call, no data read, no size check.
+fn file_exists_on_disk(out: &Path, entry: &Entry) -> bool {
     let Ok(path) = safe_join(out, &entry.path) else { return false };
-    std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file() && m.len() == entry.size)
+    std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
 }
 
-/// Whether `entry` is already on disk complete. By default this checks only the name and exact
-/// size. With `verify_existing`, the archived size and CRC must match, or (when the archive's
-/// checksum kind is unknown) the repack's MD5 list must confirm the file.
+/// Whether `entry` should be skipped as already on disk. By default this matches only the file
+/// name (the path exists as a regular file), whatever its size. With `verify_existing`, the
+/// archived size and CRC must match, or (when the archive's checksum kind is unknown) the
+/// repack's MD5 list must confirm the file.
 fn entry_complete_on_disk(checksum: Checksum, out: &Path, entry: &Entry, opts: &Options) -> bool {
     if !opts.verify_existing {
-        return file_has_archived_size(out, entry);
+        return file_exists_on_disk(out, entry);
     }
     match existing_entry_status(out, entry, checksum) {
         ExistingStatus::Complete => true,

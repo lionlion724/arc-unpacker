@@ -103,11 +103,11 @@ pub struct InstallOptions {
     pub only_archives: Option<Vec<String>>,
     /// Archive-relative file paths to extract in selective repair mode; None = normal install.
     pub selected_entries: Option<Vec<String>>,
-    /// Skip files (and whole archives) whose output is already complete on disk: name and exact
-    /// size match by default. Damaged or partial files are replaced.
+    /// Skip files (and whole archives) whose output file name already exists on disk. Matched
+    /// by name only by default, regardless of size.
     pub skip_existing: bool,
     /// With `skip_existing`: verify existing files fully (size + archive CRC, or the repack's
-    /// MD5 list) instead of checking only name and size.
+    /// MD5 list) instead of matching the name only.
     pub verify_existing: bool,
 }
 
